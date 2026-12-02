@@ -1,6 +1,6 @@
 # Macintosh Classic Mini Finans Bilgisayarı
 
-Masamın köşesinde sessizce durup canlı **Gram Altın, Dolar/TL, Bitcoin veya istediğim herhangi bir borsa verisini** gösteren, gerektiğinde beni Türkçe sesli olarak uyaran minyatür bir **Macintosh Classic II** yapma fikriyle bu projeye başladım. Ortaya tek bir **ESP32-C3 SuperMini**, küçücük bir `0.96"` OLED ekran, dahili batarya, gizli bir dokunmatik sensör ve tamamı 3D yazıcıdan çıkan retro bir kasa çıktı.
+Masamın köşesinde sessizce durup canlı **Gram Altın, Dolar/TL, Bitcoin veya istediğim herhangi bir borsa verisini** gösteren, gerektiğinde beni Türkçe sesli bildirimleri ile uyaran minyatür bir finans cihazı yapma fikriyle bu projeye başladım. Ortaya tek bir **ESP32-C3 SuperMini**, küçücük bir `0.96"` OLED ekran, dahili batarya, gizli bir dokunmatik sensör ve tamamı 3D yazıcıdan çıkan retro bir kasa çıktı.
 
 ![Tamamlanmış Mini Macintosh Classic Finans Bilgisayarı](images/05_final_classic_mac.jpg)
 
@@ -94,6 +94,45 @@ Alttan 4 adet M2 vida sıkıldıktan sonra cihaz hazır. Hem pil üzerinde taş�
 2. Telefon veya bilgisayardan **`Mini Finans Kurulum`** Wi-Fi ağına bağlanın.
 3. Tarayıcıda **`http://192.168.4.1`** adresini açın, **Wi-Fi Ağlarını Listele** butonuyla açılan pencereden ağınızı seçip şifrenizi kaydedin.
 4. Cihaz bağlandığında OLED ekranda **`finans.local`** yazar; aynı ağdaki tarayıcınızdan **`http://finans.local`** adresine girerek 3 slotu dilediğiniz gibi özelleştirebilirsiniz.
+
+---
+## Yazılım Mimarisi ve API Servisleri
+
+Cihazın yazılımı harici bir ara sunucuya (backend) veya ücretli bir API anahtarına ihtiyaç duymadan, doğrudan ESP32-C3 üzerinde çalışacak şekilde **C++ / PlatformIO** (`espressif32`, Arduino framework) ile geliştirildi. Ekran çizimi için `Adafruit SSD1306` ve `Adafruit GFX Library`, JSON ayrıştırma/üretme için `ArduinoJson` (v7) kütüphaneleri kullanıldı. Hem Flash hafızada saklanan gömülü web arayüzüne hem de 16-bit PCM Türkçe ses kliplerine rahatça yer açabilmek için `huge_app.csv` bölümleme tablosu tercih edildi.
+
+### Yahoo Finance API ve Sentetik Gram Altın Hesabı
+
+Cihaz finansal verileri almak için doğrudan HTTPS (`WiFiClientSecure` + `HTTPClient`) üzerinden **Yahoo Finance** uç noktalarına bağlanır:
+
+- **Çift Sunuculu Yedeklilik (Failover):** İstekler önce `https://query1.finance.yahoo.com` adresine gönderilir. Geçici ağ veya sunucu hatalarında (`400` ve `404` kodları hariç) istemci otomatik olarak `https://query2.finance.yahoo.com` yedeğine geçer.
+- **Canlı Fiyat ve Grafik Uç Noktası (`/v8/finance/spark`):** Ana ekrandaki 3 enstrümanın anlık fiyatı, günlük değişimi ve 5 günlük özet grafiği (`range=5d&interval=1d`) tek bir toplu istekte çekilir. Dokunmatik sensörle detay grafik görünümüne geçildiğinde ise seçili zaman aralığına göre `1G` (`1d` / `30m`), `1H` (`5d` / `1h`), `1A` (`1mo` / `1d`) ve `1Y` (`1y` / `1wk`) parametreleriyle veri indirilir. Gelen zaman serileri OLED çözünürlüğüne ve RAM sınırına göre örneklenir (sparkline en fazla `16`, detay grafiği en fazla `48` nokta).
+- **Canlı Sembol Arama (`/v1/finance/search`):** Web panelindeki arama kutusu bu uç noktayı kullanır (`quotesCount=6&newsCount=0`). RAM tasarrufu için `ArduinoJson` **Deserialization Filter** özelliğiyle yanıtın tamamı yerine yalnızca `symbol`, `shortname`, `exchDisp` ve `typeDisp` alanları ayrıştırılır.
+- **Sentetik Gram Altın (`GRAM_GOLD_TRY`):** Yahoo Finance'te doğrudan TL cinsinden Gram Altın sembolü bulunmadığından, `finance_client.cpp` aynı istek içinde **Ons Altın (`GC=F`)** ve **Dolar/TL (`USDTRY=X`)** serilerini birlikte çeker. Zaman damgalarını (`timestamp`) eşleştirerek her noktada `(Ons Altın × USD/TRY) / 31.1034768` (troy ons sabiti) formülüyle hem canlı Gram Altın fiyatını hem de geçmiş grafik noktalarını cihaz üzerinde hesaplar.
+- **TLS ve Bellek Korumaları:** ESP32-C3'ün kısıtlı RAM'inde kararlılığı korumak için her HTTPS çağrısı öncesinde en az `40 KB` bitişik boş heap (`MIN_TLS_CONTIG_HEAP_BYTES`) kontrol edilir. Yanıtlar sıkıştırmasız (`Accept-Encoding: identity`) ve `HTTP/1.0` akışı üzerinden en fazla `16 KB` gövde sınırıyla okunur; eşzamanlı ağ erişimleri FreeRTOS mutex kilidiyle korunur.
+
+### Modüler Firmware Yapısı (`src/`)
+
+| Dosya | Sorumluluk ve Teknik Detaylar |
+|---|---|
+| [main.cpp](https://github.com/ademkivanc/FinancialComputer/blob/main/src/main.cpp) | FreeRTOS görev koordinasyonu (`FinanceTask` ağ isteklerini arka planda yürütürken ana döngü UI, web sunucusu ve dokunmatik sensörü bloklamaz), `%0.2` histerezisli fiyat alarmı değerlendirme motoru, Wi-Fi otomatik yeniden bağlanma, `30 sn` Task Watchdog ve heap parçalanması koruması |
+| [finance_client.cpp](https://github.com/ademkivanc/FinancialComputer/blob/main/src/finance_client.cpp) | Yahoo Finance HTTPS istemcisi, `query1` / `query2` failover, sentetik Gram Altın hesaplama ve zaman damgası hizalama, filtrelenmiş sembol arama |
+| [web_portal.cpp](https://github.com/ademkivanc/FinancialComputer/blob/main/src/web_portal.cpp) | Port `80` üzerinde gömülü HTTP sunucusu, ilk kurulumda `DNSServer` tabanlı **Captive Portal** (`192.168.4.1`), normal çalışma modunda **mDNS (`http://finans.local`)** ve `PROGMEM` içinde saklanan tek sayfalık (SPA) web arayüzü |
+| [oled_display_renderer.cpp](https://github.com/ademkivanc/FinancialComputer/blob/main/src/oled_display_renderer.cpp) | `128×64` SSD1306 I2C ekran (`0x3C` / `0x3D` otomatik algılama, `400 kHz`), özel `7×10` piksel fiyat fontu, Classic Mac açılış logosu, çizgi grafik ve yanıp sönen alarm arayüzü |
+| [audio_alert.cpp](https://github.com/ademkivanc/FinancialComputer/blob/main/src/audio_alert.cpp) | ESP-IDF standart I2S sürücüsü (`driver/i2s_std.h`) ile `16 kHz / 16-bit` DMA ses çıkışı, ayrı `AudioTask` kuyruğu, açılışta patlama sesini önleyen sessizlik ön yüklemesi, kısa dikkat tonu ve `tanhf()` tabanlı soft-limiter ile Flash'taki (`PROGMEM`) Türkçe PCM ses kliplerinin çalınması |
+| [settings_store.cpp](https://github.com/ademkivanc/FinancialComputer/blob/main/src/settings_store.cpp) | Wi-Fi bilgileri, 3 enstrüman slotu, alt/üst fiyat alarmları, yenileme periyodu (`10–600 sn`) ve ses ayarlarının ESP32 **NVS (`Preferences`)** hafızasında kalıcı olarak saklanması ve sınır doğrulaması |
+
+> **RF Kararlılık Notu:** ESP32-C3 SuperMini üzerindeki kompakt seramik antende bağlantı kopmalarını önlemek için Wi-Fi çıkış gücü yazılım tarafında `8.5 dBm` seviyesine (`WIFI_TX_POWER_LEVEL`) düşürülmüş ve güç tasarrufu uyku modu (`WiFi.setSleep(false)`) kapatılmıştır.
+
+### Yerel Web Yönetim Paneli ve Cihaz İçi REST API
+
+`http://finans.local` üzerinden açılan web paneli harici hiçbir servise bağlanmaz; tarayıcı arayüzü doğrudan cihazın sunduğu yerel JSON uç noktalarıyla haberleşir:
+
+- **`GET /api/state`:** Anlık fiyatlar, mini grafik (`spark`) verileri, aktif detay grafiği, alarm durumu, Wi-Fi sinyal gücü (`rssi`), boş bellek (`freeHeapKb`, `maxAllocKb`) ve çalışma süresini (`uptimeSec`) döndürür.
+- **`POST /api/config`:** 3 enstrüman slotunu, fiyat alarmlarını, yenileme süresini ve ses ayarlarını doğrulayıp NVS hafızasına kaydeder ve anlık veri çekimini tetikler.
+- **`POST /api/control`:** OLED ekranı tarayıcıdan uzaktan yönetir (`dashboard`, `detail`, `range`, `refresh`).
+- **`GET /api/search?q=...`:** Yahoo Finance sembol arama uç noktası için yerel proxy görevi görür.
+- **`POST /api/alarm/dismiss` & `POST /api/audio/test`:** Çalan aktif alarmı uzaktan susturur veya seçili ses seviyesini/uyarı yönünü anında test eder.
+- **`GET /api/wifi-scan`, `POST /api/wifi`, `POST /api/wifi/reset`:** Çevredeki Wi-Fi ağlarını tarar, seçilen ağ bilgilerini NVS'ye kaydeder veya cihazı tekrar Captive Portal kurulum moduna alır.
 
 ---
 
